@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xun2202 <98207886+Xun2202@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:37:42 +0000
+Subject: [PATCH] Reader: view stills and GIFs from mixed albums outside the
+ video player
+
+Use the Anikku image reader for the two mixed-media sources. Keep video and external player choices, and record history only when an image loads. Mihon already uses its reader and Animeko does not load these sources.
+---
+ app/src/main/AndroidManifest.xml              |   6 +
+ .../kanade/tachiyomi/ui/main/MainActivity.kt  |  10 +
+ .../tachiyomi/ui/player/PlayerActivity.kt     |  11 +
+ .../ui/reader/SourceGalleryActivity.kt        | 309 ++++++++++++++++++
+ .../tachiyomi/ui/reader/SourceImagePolicy.kt  |  24 ++
+ .../ui/reader/SourceImagePolicyTest.kt        |  24 ++
+ .../moko-resources/base/strings.xml           |   4 +
+ .../moko-resources/zh-rCN/strings.xml         |   4 +
+ 8 files changed, 392 insertions(+)
+ create mode 100644 app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceGalleryActivity.kt
+ create mode 100644 app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicy.kt
+ create mode 100644 app/src/test/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicyTest.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index d577bf9..5b4c2f2 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -252,6 +252,12 @@
+                 android:resource="@xml/searchable" />
+         </activity>
+ 
++        <activity
++            android:name=".ui.reader.SourceGalleryActivity"
++            android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout"
++            android:exported="false"
++            android:theme="@style/Theme.Tachiyomi" />
++
+         <activity
+             android:name=".ui.player.PlayerActivity"
+             android:autoRemoveFromRecents="true"
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
+index 28fa9cc..cb9880d 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
+@@ -90,6 +90,9 @@ import eu.kanade.tachiyomi.ui.more.NewUpdateScreen
+ import eu.kanade.tachiyomi.ui.more.OnboardingScreen
+ import eu.kanade.tachiyomi.ui.player.ExternalIntents
+ import eu.kanade.tachiyomi.ui.player.PlayerActivity
++import eu.kanade.tachiyomi.ui.reader.SourceGalleryActivity
++import eu.kanade.tachiyomi.ui.reader.SourceImagePolicy
++import tachiyomi.domain.anime.interactor.GetAnime
+ import eu.kanade.tachiyomi.util.system.HarmonyFramePerf
+ import eu.kanade.tachiyomi.util.system.HarmonyFramePerfButton
+ import eu.kanade.tachiyomi.util.system.applyHarmonyWindowInsets
+@@ -647,6 +650,13 @@ class MainActivity : BaseActivity() {
+                 } ?: return
+                 externalPlayerResult?.launch(intent) ?: return
+             } else {
++                val anime = Injekt.get<GetAnime>().await(animeId)
++                if (anime != null && SourceImagePolicy.openInGallery(anime.source, anime.url, anime.ogGenre?.firstOrNull()) &&
++                    (video == null || SourceImagePolicy.isImage(anime.source, video.mpvArgs))
++                ) {
++                    context.startActivity(SourceGalleryActivity.intent(context, animeId, episodeId, videoIndex))
++                    return
++                }
+                 context.startActivity(
+                     PlayerActivity.newIntent(
+                         context,
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
+index 611f8f6..5314256 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
+@@ -84,6 +84,8 @@ import eu.kanade.tachiyomi.source.online.HttpSource
+ import eu.kanade.tachiyomi.torrentServer.TorrentServerApi
+ import eu.kanade.tachiyomi.torrentServer.TorrentServerUtils
+ import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
++import eu.kanade.tachiyomi.ui.reader.SourceGalleryActivity
++import eu.kanade.tachiyomi.ui.reader.SourceImagePolicy
+ import eu.kanade.tachiyomi.ui.player.controls.PlayerControls
+ import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
+ import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
+@@ -1211,6 +1213,15 @@ class PlayerActivity : BaseActivity() {
+         if (player.isExiting) return
+         if (video == null) return
+ 
++        // A notification or advancing from a video in a mixed album can skip MainActivity.
++        val anime = viewModel.currentAnime.value
++        val episodeId = viewModel.currentEpisode.value?.id
++        if (anime != null && episodeId != null && SourceImagePolicy.isImage(anime.source, video.mpvArgs)) {
++            startActivity(SourceGalleryActivity.intent(this, anime.id, episodeId, viewModel.selectedHosterVideoIndex.value.second))
++            finish()
++            return
++        }
++
+         viewModel.setIsStopped(false)
+         setHttpOptions(video)
+ 
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceGalleryActivity.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceGalleryActivity.kt
+new file mode 100644
+index 0000000..0186357
+--- /dev/null
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceGalleryActivity.kt
+@@ -0,0 +1,309 @@
++package eu.kanade.tachiyomi.ui.reader
++
++import android.content.Context
++import android.content.Intent
++import android.os.Bundle
++import androidx.activity.enableEdgeToEdge
++import androidx.compose.foundation.background
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.safeDrawingPadding
++import androidx.compose.foundation.pager.HorizontalPager
++import androidx.compose.foundation.pager.rememberPagerState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
++import androidx.compose.material.icons.automirrored.outlined.NavigateNext
++import androidx.compose.material.icons.filled.Close
++import androidx.compose.material3.Button
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.key
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.viewinterop.AndroidView
++import androidx.core.view.WindowCompat
++import androidx.core.view.WindowInsetsCompat
++import androidx.core.view.WindowInsetsControllerCompat
++import eu.kanade.domain.source.interactor.GetIncognitoState
++import eu.kanade.tachiyomi.animesource.model.Video
++import eu.kanade.tachiyomi.network.NetworkHelper
++import eu.kanade.tachiyomi.network.await
++import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
++import eu.kanade.tachiyomi.ui.player.PlayerActivity
++import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
++import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
++import eu.kanade.tachiyomi.util.system.installHarmonyWindowInsets
++import eu.kanade.tachiyomi.util.view.setComposeContent
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.awaitCancellation
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import okhttp3.CookieJar
++import okhttp3.Request
++import okio.BufferedSource
++import okio.buffer
++import okio.source
++import tachiyomi.core.common.util.system.ImageUtil
++import tachiyomi.domain.anime.interactor.GetAnime
++import tachiyomi.domain.anime.model.Anime
++import tachiyomi.domain.chapter.interactor.UpdateChapter
++import tachiyomi.domain.chapter.model.ChapterUpdate
++import tachiyomi.domain.episode.interactor.GetEpisodesByAnimeId
++import tachiyomi.domain.episode.model.Episode
++import tachiyomi.domain.history.interactor.UpsertHistory
++import tachiyomi.domain.history.model.HistoryUpdate
++import tachiyomi.domain.source.service.SourceManager
++import tachiyomi.i18n.MR
++import tachiyomi.i18n.ank.AMR
++import tachiyomi.presentation.core.components.rememberFrameTimeProtectedPagerFlingBehavior
++import tachiyomi.presentation.core.components.settlePagerOnWidthChange
++import tachiyomi.presentation.core.i18n.stringResource
++import uy.kohesive.injekt.Injekt
++import uy.kohesive.injekt.api.get
++import java.io.File
++import java.util.Date
++
++/** Resolve only the selected page. Never send images to mpv, or mark a prefetched page as seen. */
++class SourceGalleryActivity : BaseActivity() {
++    private val manager by lazy { Injekt.get<SourceManager>() }
++    private val mediaClient by lazy {
++        Injekt.get<NetworkHelper>().nonCloudflareClient.newBuilder()
++            .apply {
++                interceptors().clear()
++                networkInterceptors().clear()
++            }
++            .cache(null)
++            .cookieJar(CookieJar.NO_COOKIES)
++            .build()
++    }
++
++    private data class Album(val anime: Anime, val pages: List<Episode>, val start: Int)
++    private data class Picture(val bytes: BufferedSource, val animated: Boolean)
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        registerSecureActivity(this)
++        super.onCreate(savedInstanceState)
++        enableEdgeToEdge()
++        installHarmonyWindowInsets()
++        val bars = WindowCompat.getInsetsController(window, window.decorView)
++        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++        bars.isAppearanceLightStatusBars = false
++        bars.isAppearanceLightNavigationBars = false
++        setComposeContent {
++            var album by remember { mutableStateOf<Album?>(null) }
++            var visible by remember { mutableStateOf(true) }
++            LaunchedEffect(visible) {
++                if (visible) bars.show(WindowInsetsCompat.Type.systemBars()) else bars.hide(WindowInsetsCompat.Type.systemBars())
++            }
++            LaunchedEffect(Unit) {
++                val anime = Injekt.get<GetAnime>().await(intent.getLongExtra("animeId", -1))
++                if (anime == null || !SourceImagePolicy.supports(anime.source)) {
++                    finish()
++                    return@LaunchedEffect
++                }
++                val pages = Injekt.get<GetEpisodesByAnimeId>().await(anime.id).sortedBy { it.chapterNumber }
++                val start = pages.indexOfFirst { it.id == intent.getLongExtra("episodeId", -1) }
++                if (start < 0) finish() else album = Album(anime, pages, start)
++            }
++            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
++                val current = album
++                if (current == null) {
++                    CircularProgressIndicator(color = Color.White)
++                } else {
++                    Gallery(current, visible) { visible = !visible }
++                }
++                if (visible) {
++                    IconButton(
++                        onClick = { finish() },
++                        modifier = Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(8.dp)
++                            .background(Color.Black.copy(alpha = 0.56f), CircleShape),
++                    ) {
++                        Icon(Icons.Filled.Close, stringResource(MR.strings.action_close), tint = Color.White)
++                    }
++                }
++            }
++        }
++    }
++
++    @Composable
++    private fun Gallery(album: Album, visible: Boolean, toggle: () -> Unit) {
++        val pager = rememberPagerState(initialPage = album.start) { album.pages.size }
++        val scope = rememberCoroutineScope()
++        var initial by remember { mutableStateOf(true) }
++        Box(Modifier.fillMaxSize()) {
++            HorizontalPager(
++                state = pager,
++                modifier = Modifier.fillMaxSize().settlePagerOnWidthChange(pager),
++                flingBehavior = rememberFrameTimeProtectedPagerFlingBehavior(pager),
++                key = { album.pages[it].id },
++            ) { page ->
++                if (page == pager.settledPage) {
++                    val first = initial && page == album.start
++                    MediaPage(album.anime, album.pages[page], first, toggle) { initial = false }
++                } else {
++                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
++                        Text("${page + 1} / ${album.pages.size}", color = Color.LightGray)
++                    }
++                }
++            }
++            if (visible && album.pages.size > 1) {
++                val page = pager.currentPage
++                Row(
++                    Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp)
++                        .background(Color.Black.copy(alpha = 0.64f), CircleShape),
++                    verticalAlignment = Alignment.CenterVertically,
++                ) {
++                    IconButton(enabled = page > 0, onClick = { scope.launch { pager.animateScrollToPage(page - 1) } }) {
++                        Icon(Icons.AutoMirrored.Outlined.NavigateBefore, stringResource(AMR.strings.gallery_previous), tint = if (page > 0) Color.White else Color.Gray)
++                    }
++                    Text("${page + 1} / ${album.pages.size}", color = Color.White)
++                    IconButton(enabled = page < album.pages.lastIndex, onClick = { scope.launch { pager.animateScrollToPage(page + 1) } }) {
++                        Icon(Icons.AutoMirrored.Outlined.NavigateNext, stringResource(AMR.strings.gallery_next), tint = if (page < album.pages.lastIndex) Color.White else Color.Gray)
++                    }
++                }
++            }
++        }
++    }
++
++    @Composable
++    private fun MediaPage(anime: Anime, episode: Episode, first: Boolean, toggle: () -> Unit, resolved: () -> Unit) {
++        var retry by remember { mutableIntStateOf(0) }
++        key(retry) {
++            var picture by remember { mutableStateOf<Picture?>(null) }
++            var failed by remember { mutableStateOf(false) }
++            var loaded by remember { mutableStateOf(false) }
++            var movie by remember { mutableStateOf<Intent?>(null) }
++            LaunchedEffect(episode.id) {
++                var bytes: BufferedSource? = null
++                try {
++                    manager.isInitialized.first { it }
++                    val hosts = withContext(Dispatchers.IO) {
++                        EpisodeLoader.getHosters(episode, anime, manager.getOrStub(anime.source))
++                    }
++                    val variants = hosts.firstOrNull()?.videoList.orEmpty()
++                    val chosen = if (first) intent.getIntExtra("variant", -1) else -1
++                    val index = chosen.takeIf { it in variants.indices }
++                        ?: variants.indexOfFirst { it.preferred }.coerceAtLeast(0)
++                    val media = variants[index]
++                    if (SourceImagePolicy.isImage(anime.source, media.mpvArgs)) {
++                        val result = withContext(Dispatchers.IO) {
++                            val source = downloadImage(media)
++                            bytes = source
++                            Picture(source, ImageUtil.isAnimatedAndSupported(source))
++                        }
++                        picture = result
++                    } else {
++                        val player = PlayerActivity.newIntent(this@SourceGalleryActivity, anime.id, episode.id, hosts, 0, index)
++                        if (first) {
++                            startActivity(player)
++                            finish()
++                        } else {
++                            movie = player
++                        }
++                    }
++                    resolved()
++                    awaitCancellation()
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (_: Exception) {
++                    failed = true
++                } finally {
++                    bytes?.close()
++                }
++            }
++            LaunchedEffect(loaded) {
++                if (loaded && !Injekt.get<GetIncognitoState>().await(anime.source)) {
++                    Injekt.get<UpsertHistory>().await(HistoryUpdate(episode.id, Date(), 0))
++                    if (!episode.read) Injekt.get<UpdateChapter>().await(ChapterUpdate(episode.id, read = true))
++                }
++            }
++            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
++                val image = picture
++                val play = movie
++                if (image != null && !failed) {
++                    AndroidView(
++                        modifier = Modifier.fillMaxSize(),
++                        factory = { context ->
++                            ReaderPageImageView(context).apply {
++                                onViewClicked = toggle
++                                onImageLoaded = { loaded = true }
++                                onImageLoadError = { failed = true }
++                                setImage(image.bytes, image.animated, ReaderPageImageView.Config(zoomDuration = 250))
++                            }
++                        },
++                        onReset = null,
++                        onRelease = { view -> view.recycle() },
++                    )
++                }
++                when {
++                    failed -> Column(
++                        horizontalAlignment = Alignment.CenterHorizontally,
++                        verticalArrangement = Arrangement.spacedBy(12.dp),
++                    ) {
++                        Text(stringResource(AMR.strings.gallery_error), color = Color.White)
++                        Button(onClick = { retry++ }) { Text(stringResource(MR.strings.action_retry)) }
++                    }
++                    play != null -> Button(onClick = { startActivity(play) }) {
++                        Text(stringResource(AMR.strings.gallery_play))
++                    }
++                    !loaded -> CircularProgressIndicator(color = Color.White)
++                }
++            }
++        }
++    }
++
++    // Keep compressed originals out of the Java heap. The open file is unlinked before
++    // handing it to the decoder, and closed on paging, cancellation or leaving the gallery.
++    private suspend fun downloadImage(video: Video): BufferedSource {
++        val request = Request.Builder().url(video.videoUrl).apply { video.headers?.let { headers(it) } }.build()
++        require(request.url.isHttps)
++        val file = File.createTempFile("gallery-", ".tmp", cacheDir)
++        try {
++            mediaClient.newCall(request).await().use { response ->
++                check(response.isSuccessful)
++                file.outputStream().use { output ->
++                    val input = response.body.byteStream()
++                    val buffer = ByteArray(64 * 1024)
++                    while (true) {
++                        currentCoroutineContext().ensureActive()
++                        val count = input.read(buffer)
++                        if (count == -1) break
++                        output.write(buffer, 0, count)
++                    }
++                }
++            }
++            return file.source().buffer()
++        } finally {
++            file.delete()
++        }
++    }
++
++    companion object {
++        fun intent(context: Context, animeId: Long, episodeId: Long, variant: Int): Intent =
++            Intent(context, SourceGalleryActivity::class.java)
++                .putExtra("animeId", animeId)
++                .putExtra("episodeId", episodeId)
++                .putExtra("variant", variant)
++    }
++}
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicy.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicy.kt
+new file mode 100644
+index 0000000..3d40a8c
+--- /dev/null
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicy.kt
+@@ -0,0 +1,24 @@
++package eu.kanade.tachiyomi.ui.reader
++
++/** These sources explicitly expose stills and GIFs as looping video variants on old hosts. */
++internal object SourceImagePolicy {
++    private const val IDOL = 8606774335802664361L
++    private const val SANKAKU = 3487122708684647604L
++
++    fun supports(sourceId: Long) = sourceId == IDOL || sourceId == SANKAKU
++
++    fun openInGallery(sourceId: Long, path: String, firstGenre: String?): Boolean {
++        if (!supports(sourceId)) return false
++        return when {
++            path.startsWith("/books/") || path.startsWith("/collections/") -> true
++            path.startsWith("/posts/") -> firstGenre != "视频"
++            else -> false
++        }
++    }
++
++    // Use the resolved entry, not a guess based on a signed URL, cover or title.
++    fun isImage(sourceId: Long, options: List<Pair<String, String>>): Boolean =
++        supports(sourceId) && options.any { (key, value) ->
++            value == "inf" && (key == "image-display-duration" || key == "loop-file")
++        }
++}
+diff --git a/app/src/test/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicyTest.kt b/app/src/test/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicyTest.kt
+new file mode 100644
+index 0000000..0fa7b84
+--- /dev/null
++++ b/app/src/test/java/eu/kanade/tachiyomi/ui/reader/SourceImagePolicyTest.kt
+@@ -0,0 +1,24 @@
++package eu.kanade.tachiyomi.ui.reader
++
++import org.junit.jupiter.api.Assertions.assertFalse
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.jupiter.api.Test
++
++class SourceImagePolicyTest {
++    @Test
++    fun onlyMixedSourcesUseTheGallery() {
++        for (id in listOf(8606774335802664361L, 3487122708684647604L)) {
++            assertTrue(SourceImagePolicy.openInGallery(id, "/posts/photo", "图片"))
++            assertTrue(SourceImagePolicy.openInGallery(id, "/posts/animation", "GIF"))
++            assertTrue(SourceImagePolicy.openInGallery(id, "/books/post", null))
++            assertTrue(SourceImagePolicy.openInGallery(id, "/collections/post", null))
++            assertFalse(SourceImagePolicy.openInGallery(id, "/posts/movie", "视频"))
++            assertTrue(SourceImagePolicy.isImage(id, listOf("image-display-duration" to "inf", "start" to "0")))
++            assertTrue(SourceImagePolicy.isImage(id, listOf("loop-file" to "inf")))
++            assertFalse(SourceImagePolicy.isImage(id, emptyList()))
++            assertFalse(SourceImagePolicy.isImage(id, listOf("loop-file" to "2")))
++        }
++        assertFalse(SourceImagePolicy.openInGallery(7L, "/posts/photo", "图片"))
++        assertFalse(SourceImagePolicy.isImage(7L, listOf("loop-file" to "inf")))
++    }
++}
+diff --git a/i18n-ank/src/commonMain/moko-resources/base/strings.xml b/i18n-ank/src/commonMain/moko-resources/base/strings.xml
+index db93950..56493f6 100644
+--- a/i18n-ank/src/commonMain/moko-resources/base/strings.xml
++++ b/i18n-ank/src/commonMain/moko-resources/base/strings.xml
+@@ -325,4 +325,8 @@
+     <string name="syncyomi_protocol_account_changed">The sync account changed. Start syncing again with the selected account.</string>
+     <string name="syncyomi_protocol_invalid_reply">The server returned an invalid SyncYomi response. Check the service address.</string>
+     <string name="syncyomi_protocol_http_error">SyncYomi returned HTTP %1$d. Check the server address and API key.</string>
++    <string name="gallery_previous">Previous page</string>
++    <string name="gallery_next">Next page</string>
++    <string name="gallery_error">Could not open this page. Check your connection or sign in to the source.</string>
++    <string name="gallery_play">Play video</string>
+ </resources>
+diff --git a/i18n-ank/src/commonMain/moko-resources/zh-rCN/strings.xml b/i18n-ank/src/commonMain/moko-resources/zh-rCN/strings.xml
+index 997b92a..6baa6f1 100644
+--- a/i18n-ank/src/commonMain/moko-resources/zh-rCN/strings.xml
++++ b/i18n-ank/src/commonMain/moko-resources/zh-rCN/strings.xml
+@@ -304,4 +304,8 @@
+     <string name="syncyomi_protocol_account_changed">同步账号已更改。请使用选定的账号重新同步。</string>
+     <string name="syncyomi_protocol_invalid_reply">服务器返回的数据不符合 SyncYomi 协议，请检查服务地址。</string>
+     <string name="syncyomi_protocol_http_error">SyncYomi 返回 HTTP %1$d。请检查服务地址和 API 密钥。</string>
++    <string name="gallery_previous">上一页</string>
++    <string name="gallery_next">下一页</string>
++    <string name="gallery_error">无法打开此页，请检查网络或登录来源后重试</string>
++    <string name="gallery_play">播放视频</string>
+ </resources>
