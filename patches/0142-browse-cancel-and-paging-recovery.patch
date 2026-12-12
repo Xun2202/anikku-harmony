@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xun2202 <98207886+Xun2202@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:42:33 +0000
+Subject: [PATCH] Browse: distinguish cancelled recommendations and the end of
+ an anime feed from failures
+
+Do not poison retry with entries not yet written to the library. Cancellation is not a user error. Applies to the Anikku catalogue and its parallel related-anime lookups.
+---
+ .../eu/kanade/tachiyomi/ui/main/MainActivity.kt |  2 +-
+ .../eu/kanade/tachiyomi/ui/manga/MangaScreen.kt |  2 ++
+ .../tachiyomi/ui/manga/MangaScreenModel.kt      |  4 ++++
+ .../tachiyomi/ui/player/PlayerActivity.kt       |  4 ++--
+ .../tachiyomi/data/source/SourcePagingSource.kt | 17 ++++++++++++++---
+ .../animesource/AnimeCatalogueSource.kt         |  3 +++
+ 6 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
+index cb9880d..d665245 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/main/MainActivity.kt
+@@ -92,7 +92,6 @@ import eu.kanade.tachiyomi.ui.player.ExternalIntents
+ import eu.kanade.tachiyomi.ui.player.PlayerActivity
+ import eu.kanade.tachiyomi.ui.reader.SourceGalleryActivity
+ import eu.kanade.tachiyomi.ui.reader.SourceImagePolicy
+-import tachiyomi.domain.anime.interactor.GetAnime
+ import eu.kanade.tachiyomi.util.system.HarmonyFramePerf
+ import eu.kanade.tachiyomi.util.system.HarmonyFramePerfButton
+ import eu.kanade.tachiyomi.util.system.applyHarmonyWindowInsets
+@@ -119,6 +118,7 @@ import tachiyomi.core.common.i18n.stringResource
+ import tachiyomi.core.common.util.lang.launchIO
+ import tachiyomi.core.common.util.lang.withUIContext
+ import tachiyomi.core.common.util.system.logcat
++import tachiyomi.domain.anime.interactor.GetAnime
+ import tachiyomi.domain.backup.service.BackupPreferences
+ import tachiyomi.domain.library.service.LibraryPreferences
+ import tachiyomi.domain.release.interactor.GetApplicationRelease
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreen.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreen.kt
+index fccf94b..322d042 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreen.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreen.kt
+@@ -243,6 +243,8 @@ class MangaScreen(
+                     withIOContext {
+                         assistUrl = getMangaUrl(screenModel.manga, screenModel.source)
+                     }
++                } catch (e: CancellationException) {
++                    throw e
+                 } catch (e: Exception) {
+                     logcat(LogPriority.ERROR, e) { "Failed to get anime URL" }
+                 }
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreenModel.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreenModel.kt
+index f24420e..da2a15d 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreenModel.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaScreenModel.kt
+@@ -1312,6 +1312,8 @@ class MangaScreenModel(
+         setRelatedMangasFetchedStatus(false)
+ 
+         fun exceptionHandler(e: Throwable) {
++            // Leaving the detail screen cancels the recommendation scope.
++            if (e is CancellationException) return
+             logcat(LogPriority.ERROR, e)
+             val message = with(context) { e.formattedMessage }
+ 
+@@ -1343,6 +1345,8 @@ class MangaScreenModel(
+                     }
+                 }
+             }
++        } catch (e: CancellationException) {
++            throw e
+         } catch (e: Exception) {
+             exceptionHandler(e)
+         } finally {
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
+index 5314256..5aa89a9 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/player/PlayerActivity.kt
+@@ -84,8 +84,6 @@ import eu.kanade.tachiyomi.source.online.HttpSource
+ import eu.kanade.tachiyomi.torrentServer.TorrentServerApi
+ import eu.kanade.tachiyomi.torrentServer.TorrentServerUtils
+ import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
+-import eu.kanade.tachiyomi.ui.reader.SourceGalleryActivity
+-import eu.kanade.tachiyomi.ui.reader.SourceImagePolicy
+ import eu.kanade.tachiyomi.ui.player.controls.PlayerControls
+ import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
+ import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
+@@ -93,6 +91,8 @@ import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
+ import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+ import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
+ import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
++import eu.kanade.tachiyomi.ui.reader.SourceGalleryActivity
++import eu.kanade.tachiyomi.ui.reader.SourceImagePolicy
+ import eu.kanade.tachiyomi.util.system.powerManager
+ import eu.kanade.tachiyomi.util.system.toShareIntent
+ import eu.kanade.tachiyomi.util.system.toast
+diff --git a/data/src/main/java/tachiyomi/data/source/SourcePagingSource.kt b/data/src/main/java/tachiyomi/data/source/SourcePagingSource.kt
+index 8f9431a..9c931a6 100644
+--- a/data/src/main/java/tachiyomi/data/source/SourcePagingSource.kt
++++ b/data/src/main/java/tachiyomi/data/source/SourcePagingSource.kt
+@@ -7,6 +7,7 @@ import eu.kanade.tachiyomi.source.model.MangasPage
+ import eu.kanade.tachiyomi.source.model.MetadataMangasPage
+ import exh.log.xLogE
+ import exh.metadata.metadata.RaisedSearchMetadata
++import kotlinx.coroutines.CancellationException
+ import mihon.domain.manga.model.toDomainManga
+ import tachiyomi.core.common.util.QuerySanitizer.sanitize
+ import tachiyomi.core.common.util.lang.withIOContext
+@@ -55,13 +56,20 @@ abstract class BaseSourcePagingSource(
+         return try {
+             val mangasPage = withIOContext {
+                 requestNextPage(page.toInt())
+-                    .takeIf { it.mangas.isNotEmpty() }
++                    .takeIf { it.mangas.isNotEmpty() || (page > 1 && !it.hasNextPage) }
+                     ?: throw NoResultsException()
+             }
+ 
+             // SY -->
+-            getPageLoadResult(params, mangasPage)
++            if (mangasPage.mangas.isEmpty()) {
++                // A cursor may only reveal the end of a feed on the next request.
++                LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
++            } else {
++                getPageLoadResult(params, mangasPage)
++            }
+             // SY <--
++        } catch (e: CancellationException) {
++            throw e
+         } catch (e: Exception) {
+             xLogE("${this::class.simpleName}: Failed to load paging source", e)
+             LoadResult.Error(e)
+@@ -86,12 +94,15 @@ abstract class BaseSourcePagingSource(
+         val manga = mangasPage.mangas
+             // SY -->
+             .mapIndexed { index, sManga -> sManga.toDomainManga(source.id) to metadata.getOrNull(index) }
+-            .filter { seenManga.add(it.first.url) }
++            .distinctBy { it.first.url }
++            .filterNot { it.first.url in seenManga }
+             // KMK -->
+             .let { pairs -> networkToLocalManga(pairs.map { it.first }).zip(pairs.map { it.second }) }
+         // KMK <--
+         // SY <--
+ 
++        // Commit de-duplication only after the database write succeeds, so retry can replay the same page.
++        manga.mapTo(seenManga) { it.first.url }
+         return LoadResult.Page(
+             data = manga,
+             prevKey = null,
+diff --git a/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/animesource/AnimeCatalogueSource.kt b/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/animesource/AnimeCatalogueSource.kt
+index 54d71fa..7ff08e5 100644
+--- a/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/animesource/AnimeCatalogueSource.kt
++++ b/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/animesource/AnimeCatalogueSource.kt
+@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+ import eu.kanade.tachiyomi.animesource.model.AnimesPage
+ import eu.kanade.tachiyomi.animesource.model.SAnime
+ import eu.kanade.tachiyomi.source.model.SManga
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineExceptionHandler
+ import kotlinx.coroutines.coroutineScope
+ import kotlinx.coroutines.launch
+@@ -153,6 +154,7 @@ interface AnimeCatalogueSource : AnimeSource {
+         runCatching { fetchRelatedAnimeList(anime) }
+             .onSuccess { if (it.isNotEmpty()) pushResults(Pair("", it), false) }
+             .onFailure { e ->
++                if (e is CancellationException) throw e
+                 logcat(LogPriority.ERROR, e) { "## getRelatedAnimeListByExtension: $e" }
+             }
+     }
+@@ -227,6 +229,7 @@ interface AnimeCatalogueSource : AnimeSource {
+                     }
+                         .onSuccess { if (it.isNotEmpty()) pushResults(Pair(keyword, it), false) }
+                         .onFailure { e ->
++                            if (e is CancellationException) throw e
+                             logcat(LogPriority.ERROR, e) { "## getRelatedAnimeListBySearch: $e" }
+                         }
+                 }
